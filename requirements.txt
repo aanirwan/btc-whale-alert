@@ -1,0 +1,3 @@
+# Tidak ada dependensi eksternal.
+# Alat ini hanya memakai standard library Python 3.9+ (urllib, json, argparse).
+# Jadi tidak perlu `pip install` apa pun.

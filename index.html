@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BTC Whale Alert — Dashboard Publik</title>
+<style>
+  body { background:#0d1117; color:#e6edf3; font-family:Arial, sans-serif; margin:0; padding:20px; }
+  h1 { font-size:22px; margin:0; } h1 span { color:#f7931a; }
+  .sub { color:#8b949e; font-size:14px; margin:6px 0 0; }
+  .status { display:inline-block; margin-top:10px; font-size:13px; padding:4px 10px; border-radius:20px; background:#161b22; border:1px solid #30363d; }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%; background:#3fb950; margin-right:6px; animation:pulse 1.5s infinite; }
+  .dot.off { background:#f85149; animation:none; }
+  @keyframes pulse { 0%{opacity:1} 50%{opacity:.4} 100%{opacity:1} }
+  .grid { display:flex; flex-wrap:wrap; gap:10px; margin:16px 0; }
+  .card { background:#161b22; border:1px solid #30363d; border-radius:8px; padding:12px 16px; min-width:150px; }
+  .lbl { color:#8b949e; font-size:12px; } .val { font-size:20px; font-weight:bold; margin-top:4px; }
+  .val small { font-size:13px; color:#8b949e; font-weight:normal; }
+  .thresh { margin:4px 0 16px; }
+  .thresh button { background:#161b22; color:#e6edf3; border:1px solid #30363d; border-radius:20px; padding:7px 14px; margin-right:6px; cursor:pointer; font-size:14px; }
+  .thresh button.active { background:#f7931a; color:#000; border-color:#f7931a; font-weight:bold; }
+  table { width:100%; border-collapse:collapse; background:#161b22; }
+  th, td { border-bottom:1px solid #30363d; padding:10px; text-align:left; font-size:14px; vertical-align:top; }
+  th { color:#8b949e; } a { color:#58a6ff; text-decoration:none; }
+  .usd { color:#8b949e; font-size:12px; } code { color:#ffa657; }
+  tr.new { animation:flash 2s; }
+  @keyframes flash { from { background:#3a2b00; } to { background:transparent; } }
+  .foot { color:#8b949e; font-size:12px; margin-top:16px; line-height:1.6; }
+</style>
+</head>
+<body>
+<h1>🐋 <span>BTC</span> Whale Alert</h1>
+<p class="sub">Pantau transaksi besar Bitcoin secara live — gratis, tanpa login, tanpa API key.</p>
+<div class="status"><span class="dot" id="dot"></span><span id="statusText">Menghubungkan...</span></div>
+
+<div class="grid">
+  <div class="card"><div class="lbl">Harga BTC (USD)</div><div class="val" id="priceUSD">—</div></div>
+  <div class="card"><div class="lbl">Harga BTC (IDR)</div><div class="val" id="priceIDR">—</div></div>
+  <div class="card"><div class="lbl">Tinggi Blok</div><div class="val" id="blockHeight">—</div></div>
+  <div class="card"><div class="lbl">Tx di Mempool</div><div class="val" id="mempoolCount">—</div></div>
+  <div class="card"><div class="lbl">Fee Cepat</div><div class="val" id="feeFast">—</div></div>
+  <div class="card"><div class="lbl">Whale Terdeteksi</div><div class="val" id="whaleCount">0</div></div>
+</div>
+
+<div class="thresh">
+  Tampilkan transaksi ≥
+  <button data-t="10">10 BTC</button>
+  <button data-t="50">50 BTC</button>
+  <button data-t="100" class="active">100 BTC</button>
+  <button data-t="500">500 BTC</button>
+</div>
+
+<table>
+  <tr><th>Waktu (WIB)</th><th>Jumlah</th><th>Dari</th><th>Ke</th><th>TxID</th></tr>
+  <tbody id="feed">
+    <tr><td colspan="5" style="text-align:center">Memuat transaksi terbaru...</td></tr>
+  </tbody>
+</table>
+
+<p class="foot">
+  Update otomatis tiap 15 detik · Sumber data: blockchain.info &amp; mempool.space (fallback otomatis) · Harga IDR: CoinGecko<br>
+  Catatan jujur: ini sampel transaksi terbaru dari API publik, bukan semua transaksi di jaringan. Transaksi besar bisa jadi pindah antar wallet sendiri, bukan aksi jual. Bukan saran investasi.<br>
+  Kode sumber (Python, gratis): <a href="https://github.com/aanirwan/btc-whale-alert" target="_blank">github.com/aanirwan/btc-whale-alert</a>
+</p>
+
+<script>
+const DETECT_BTC = 10;          // deteksi mulai dari 10 BTC, filter tampilan yang memilih
+let displayThreshold = 100;
+const seen = new Set();
+let alerts = [];
+let priceUSD = 0;
+
+function fmtBTC(b) { return b.toLocaleString('en-US', {maximumFractionDigits: 2}) + ' BTC'; }
+function fmtUSD(u) { return '$' + Math.round(u).toLocaleString('en-US'); }
+function fmtIDR(n) { return 'Rp ' + Math.round(n).toLocaleString('id-ID'); }
+function shortAddr(a) { return a ? a.slice(0, 12) + '...' + a.slice(-6) : '—'; }
+function wibTime(ts) {
+  return new Date(ts).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' WIB';
+}
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+async function fetchJSON(url, timeout = 10000) {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), timeout);
+  try {
+    const r = await fetch(url, { signal: c.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally { clearTimeout(t); }
+}
+
+// --- Transaksi: blockchain.info dulu (100 tx), fallback mempool.space (10 tx) ---
+async function getTxs() {
+  try {
+    const d = await fetchJSON('https://blockchain.info/unconfirmed-transactions?format=json');
+    const txs = (d.txs || []).map(tx => {
+      const outs = (tx.out || []).map(o => ({ addr: o.addr || '', btc: (o.value || 0) / 1e8 }));
+      const total = outs.reduce((a, o) => a + o.btc, 0);
+      const from = (((tx.inputs || [])[0] || {}).prev_out || {}).addr || '';
+      return { txid: tx.hash, btc: total, fee: (tx.fee || 0) / 1e8, from, outs };
+    });
+    return { source: 'blockchain.info', txs };
+  } catch (e) {
+    const d = await fetchJSON('https://mempool.space/api/mempool/recent');
+    const txs = (d || []).map(tx => ({ txid: tx.txid, btc: (tx.value || 0) / 1e8, fee: (tx.fee || 0) / 1e8, from: '', outs: [], needDetail: true }));
+    return { source: 'mempool.space', txs };
+  }
+}
+
+async function getPrice() {
+  try {
+    const p = await fetchJSON('https://mempool.space/api/v1/prices');
+    if (p.USD) return p.USD;
+  } catch (e) {}
+  try {
+    const t = await fetchJSON('https://blockchain.info/ticker');
+    if (t.USD && t.USD.last) return t.USD.last;
+  } catch (e) {}
+  return 0;
+}
+
+async function getPriceIDR() {
+  try {
+    const p = await fetchJSON('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=idr');
+    return (p.bitcoin && p.bitcoin.idr) || 0;
+  } catch (e) { return 0; }
+}
+
+async function getStats() {
+  try {
+    const [mp, fees, h] = await Promise.all([
+      fetchJSON('https://mempool.space/api/mempool'),
+      fetchJSON('https://mempool.space/api/v1/fees/recommended'),
+      fetchJSON('https://mempool.space/api/blocks/tip/height')
+    ]);
+    return { height: h, count: mp.count, feeFast: fees.fastestFee };
+  } catch (e) {
+    try {
+      const [h, c] = await Promise.all([
+        fetchJSON('https://blockchain.info/q/getblockcount'),
+        fetchJSON('https://blockchain.info/q/unconfirmedcount')
+      ]);
+      return { height: h, count: c, feeFast: null };
+    } catch (e2) { return {}; }
+  }
+}
+
+function render(newIds) {
+  document.getElementById('priceUSD').textContent = priceUSD ? fmtUSD(priceUSD) : '—';
+  const shown = alerts.filter(a => a.btc >= displayThreshold);
+  document.getElementById('whaleCount').textContent = shown.length;
+  const feed = document.getElementById('feed');
+  if (!shown.length) {
+    feed.innerHTML = '<tr><td colspan="5" style="text-align:center">Belum ada transaksi ≥ ' + displayThreshold + ' BTC terdeteksi. Biarkan halaman ini terbuka, alert akan muncul otomatis.</td></tr>';
+    return;
+  }
+  feed.innerHTML = shown.slice(0, 50).map(a => {
+    const isNew = newIds.has(a.txid);
+    const to = (a.outs || []).slice().sort((x, y) => y.btc - x.btc)[0];
+    return '<tr class="' + (isNew ? 'new' : '') + '"><td>' + esc(a.timeStr) + '</td>'
+      + '<td><b>' + esc(fmtBTC(a.btc)) + '</b><br><span class="usd">' + esc(fmtUSD(a.usd)) + '</span></td>'
+      + '<td><code>' + esc(shortAddr(a.from)) + '</code></td>'
+      + '<td><code>' + esc(shortAddr(to ? to.addr : '')) + '</code></td>'
+      + '<td><a href="https://mempool.space/tx/' + esc(a.txid) + '" target="_blank">' + esc(a.txid.slice(0, 12)) + '...</a></td></tr>';
+  }).join('');
+}
+
+async function poll() {
+  const newIds = new Set();
+  try {
+    const [txRes, price, stats] = await Promise.all([getTxs(), getPrice(), getStats()]);
+    if (price) priceUSD = price;
+    if (stats.height) document.getElementById('blockHeight').textContent = Number(stats.height).toLocaleString('en-US');
+    if (stats.count != null) document.getElementById('mempoolCount').textContent = Number(stats.count).toLocaleString('en-US');
+    if (stats.feeFast != null) document.getElementById('feeFast').textContent = stats.feeFast + ' sat/vB';
+
+    for (const tx of txRes.txs) {
+      if (tx.btc < DETECT_BTC || !tx.txid || seen.has(tx.txid)) continue;
+      seen.add(tx.txid);
+      // Lengkapi alamat untuk sumber mempool.space
+      if (tx.needDetail) {
+        try {
+          const d = await fetchJSON('https://mempool.space/api/tx/' + tx.txid);
+          const vins = d.vin || [];
+          for (const v of vins) {
+            if (v.prevout && v.prevout.scriptpubkey_address) { tx.from = v.prevout.scriptpubkey_address; break; }
+          }
+          tx.outs = (d.vout || []).map(o => ({ addr: o.scriptpubkey_address || '', btc: (o.value || 0) / 1e8 }));
+          tx.btc = tx.outs.reduce((a, o) => a + o.btc, 0);
+        } catch (e) {}
+      }
+      const alert = { txid: tx.txid, btc: tx.btc, usd: tx.btc * priceUSD, from: tx.from || '', outs: tx.outs || [], timeStr: wibTime(Date.now()) };
+      alerts.unshift(alert);
+      newIds.add(tx.txid);
+    }
+    alerts = alerts.slice(0, 50);
+    document.getElementById('dot').classList.remove('off');
+    document.getElementById('statusText').textContent = 'Live · sumber: ' + txRes.source + ' · update ' + wibTime(Date.now());
+  } catch (e) {
+    document.getElementById('dot').classList.add('off');
+    document.getElementById('statusText').textContent = 'Koneksi gagal, mencoba lagi...';
+  }
+  render(newIds);
+}
+
+async function pollIDR() {
+  const idr = await getPriceIDR();
+  if (idr) document.getElementById('priceIDR').textContent = fmtIDR(idr);
+}
+
+document.querySelectorAll('.thresh button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.thresh button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    displayThreshold = parseInt(btn.dataset.t, 10);
+    render(new Set());
+  });
+});
+
+poll();
+pollIDR();
+setInterval(poll, 15000);
+setInterval(pollIDR, 60000);
+</script>
+</body>
+</html>

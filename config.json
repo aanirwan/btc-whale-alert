@@ -1,0 +1,1 @@
+{"alerts_file":"alerts.jsonl","dashboard_file":"dashboard.html","known_addresses_file":"known_addresses.json","max_alerts":50,"poll_interval_sec":30,"seen_file":"seen_txids.json","threshold_btc":100}

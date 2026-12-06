@@ -1,0 +1,5 @@
+# File hasil jalan program (jangan di-commit)
+alerts.jsonl
+seen_txids.json
+dashboard.html
+__pycache__/
