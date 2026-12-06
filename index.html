@@ -58,7 +58,7 @@
 </table>
 
 <p class="foot">
-  Update otomatis tiap 15 detik · Sumber data: blockchain.info &amp; mempool.space (fallback otomatis) · Harga IDR: CoinGecko<br>
+  Transaksi update tiap 20 detik, harga &amp; statistik tiap 30 detik · Sumber data: blockchain.info &amp; mempool.space (fallback otomatis) · Harga IDR: CoinGecko<br>
   Catatan jujur: ini sampel transaksi terbaru dari API publik, bukan semua transaksi di jaringan. Transaksi besar bisa jadi pindah antar wallet sendiri, bukan aksi jual. Bukan saran investasi.<br>
   Kode sumber (Python, gratis): <a href="https://github.com/aanirwan/btc-whale-alert" target="_blank">github.com/aanirwan/btc-whale-alert</a>
 </p>
@@ -70,16 +70,9 @@ const seen = new Set();
 let alerts = [];
 let priceUSD = 0;
 
-function fmtBTC(b) { return b.toLocaleString('en-US', {maximumFractionDigits: 2}) + ' BTC'; }
-function fmtUSD(u) { return '$' + Math.round(u).toLocaleString('en-US'); }
-function fmtIDR(n) { return 'Rp ' + Math.round(n).toLocaleString('id-ID'); }
-function shortAddr(a) { return a ? a.slice(0, 12) + '...' + a.slice(-6) : '—'; }
-function wibTime(ts) {
-  return new Date(ts).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' WIB';
-}
-function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-
-async function fetchJSON(url, timeout = 10000) {
+// Setiap bagian (transaksi, harga, statistik) update sendiri-sendiri, tidak
+// saling menunggu — jadi satu API yang lemot tidak bikin seluruh halaman macet.
+async function fetchJSON(url, timeout = 5000) {
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), timeout);
   try {
@@ -88,6 +81,15 @@ async function fetchJSON(url, timeout = 10000) {
     return await r.json();
   } finally { clearTimeout(t); }
 }
+
+function fmtBTC(b) { return b.toLocaleString('en-US', {maximumFractionDigits: 2}) + ' BTC'; }
+function fmtUSD(u) { return '$' + Math.round(u).toLocaleString('en-US'); }
+function fmtIDR(n) { return 'Rp ' + Math.round(n).toLocaleString('id-ID'); }
+function shortAddr(a) { return a ? a.slice(0, 12) + '...' + a.slice(-6) : '—'; }
+function wibTime(ts) {
+  return new Date(ts).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' WIB';
+}
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 // --- Transaksi: blockchain.info dulu (100 tx), fallback mempool.space (10 tx) ---
 async function getTxs() {
@@ -107,46 +109,80 @@ async function getTxs() {
   }
 }
 
-async function getPrice() {
+async function updateTxs() {
+  const newIds = new Set();
   try {
-    const p = await fetchJSON('https://mempool.space/api/v1/prices');
-    if (p.USD) return p.USD;
-  } catch (e) {}
+    const txRes = await getTxs();
+    for (const tx of txRes.txs) {
+      if (tx.btc < DETECT_BTC || !tx.txid || seen.has(tx.txid)) continue;
+      seen.add(tx.txid);
+      // Lengkapi alamat untuk sumber mempool.space
+      if (tx.needDetail) {
+        try {
+          const d = await fetchJSON('https://mempool.space/api/tx/' + tx.txid, 4000);
+          const vins = d.vin || [];
+          for (const v of vins) {
+            if (v.prevout && v.prevout.scriptpubkey_address) { tx.from = v.prevout.scriptpubkey_address; break; }
+          }
+          tx.outs = (d.vout || []).map(o => ({ addr: o.scriptpubkey_address || '', btc: (o.value || 0) / 1e8 }));
+          tx.btc = tx.outs.reduce((a, o) => a + o.btc, 0);
+        } catch (e) {}
+      }
+      alerts.unshift({ txid: tx.txid, btc: tx.btc, usd: tx.btc * priceUSD, from: tx.from || '', outs: tx.outs || [], timeStr: wibTime(Date.now()) });
+      newIds.add(tx.txid);
+    }
+    alerts = alerts.slice(0, 50);
+    document.getElementById('dot').classList.remove('off');
+    document.getElementById('statusText').textContent = 'Live · sumber: ' + txRes.source + ' · update ' + wibTime(Date.now());
+  } catch (e) {
+    document.getElementById('dot').classList.add('off');
+    document.getElementById('statusText').textContent = 'Koneksi gagal, mencoba lagi...';
+  }
+  renderFeed(newIds);
+}
+
+// --- Harga: blockchain.info dulu (cepat), fallback mempool.space ---
+async function updatePrice() {
   try {
     const t = await fetchJSON('https://blockchain.info/ticker');
-    if (t.USD && t.USD.last) return t.USD.last;
-  } catch (e) {}
-  return 0;
-}
-
-async function getPriceIDR() {
-  try {
-    const p = await fetchJSON('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=idr');
-    return (p.bitcoin && p.bitcoin.idr) || 0;
-  } catch (e) { return 0; }
-}
-
-async function getStats() {
-  try {
-    const [mp, fees, h] = await Promise.all([
-      fetchJSON('https://mempool.space/api/mempool'),
-      fetchJSON('https://mempool.space/api/v1/fees/recommended'),
-      fetchJSON('https://mempool.space/api/blocks/tip/height')
-    ]);
-    return { height: h, count: mp.count, feeFast: fees.fastestFee };
+    if (t.USD && t.USD.last) { priceUSD = t.USD.last; renderPrice(); return; }
+    throw new Error('no price');
   } catch (e) {
     try {
-      const [h, c] = await Promise.all([
-        fetchJSON('https://blockchain.info/q/getblockcount'),
-        fetchJSON('https://blockchain.info/q/unconfirmedcount')
-      ]);
-      return { height: h, count: c, feeFast: null };
-    } catch (e2) { return {}; }
+      const p = await fetchJSON('https://mempool.space/api/v1/prices', 4000);
+      if (p.USD) { priceUSD = p.USD; renderPrice(); }
+    } catch (e2) {}
   }
 }
 
-function render(newIds) {
+function renderPrice() {
   document.getElementById('priceUSD').textContent = priceUSD ? fmtUSD(priceUSD) : '—';
+}
+
+// --- Statistik: tinggi blok & jumlah tx dari blockchain.info, fee dari mempool.space ---
+async function updateStats() {
+  try {
+    const [h, c] = await Promise.all([
+      fetchJSON('https://blockchain.info/q/getblockcount'),
+      fetchJSON('https://blockchain.info/q/unconfirmedcount')
+    ]);
+    if (h) document.getElementById('blockHeight').textContent = Number(h).toLocaleString('en-US');
+    if (c != null) document.getElementById('mempoolCount').textContent = Number(c).toLocaleString('en-US');
+  } catch (e) {}
+  try {
+    const fees = await fetchJSON('https://mempool.space/api/v1/fees/recommended', 4000);
+    if (fees.fastestFee != null) document.getElementById('feeFast').textContent = fees.fastestFee + ' sat/vB';
+  } catch (e) {} // fee gagal = biarkan nilai lama / "—", jangan blokir yang lain
+}
+
+async function updateIDR() {
+  try {
+    const p = await fetchJSON('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=idr');
+    if (p.bitcoin && p.bitcoin.idr) document.getElementById('priceIDR').textContent = fmtIDR(p.bitcoin.idr);
+  } catch (e) {}
+}
+
+function renderFeed(newIds) {
   const shown = alerts.filter(a => a.btc >= displayThreshold);
   document.getElementById('whaleCount').textContent = shown.length;
   const feed = document.getElementById('feed');
@@ -165,62 +201,24 @@ function render(newIds) {
   }).join('');
 }
 
-async function poll() {
-  const newIds = new Set();
-  try {
-    const [txRes, price, stats] = await Promise.all([getTxs(), getPrice(), getStats()]);
-    if (price) priceUSD = price;
-    if (stats.height) document.getElementById('blockHeight').textContent = Number(stats.height).toLocaleString('en-US');
-    if (stats.count != null) document.getElementById('mempoolCount').textContent = Number(stats.count).toLocaleString('en-US');
-    if (stats.feeFast != null) document.getElementById('feeFast').textContent = stats.feeFast + ' sat/vB';
-
-    for (const tx of txRes.txs) {
-      if (tx.btc < DETECT_BTC || !tx.txid || seen.has(tx.txid)) continue;
-      seen.add(tx.txid);
-      // Lengkapi alamat untuk sumber mempool.space
-      if (tx.needDetail) {
-        try {
-          const d = await fetchJSON('https://mempool.space/api/tx/' + tx.txid);
-          const vins = d.vin || [];
-          for (const v of vins) {
-            if (v.prevout && v.prevout.scriptpubkey_address) { tx.from = v.prevout.scriptpubkey_address; break; }
-          }
-          tx.outs = (d.vout || []).map(o => ({ addr: o.scriptpubkey_address || '', btc: (o.value || 0) / 1e8 }));
-          tx.btc = tx.outs.reduce((a, o) => a + o.btc, 0);
-        } catch (e) {}
-      }
-      const alert = { txid: tx.txid, btc: tx.btc, usd: tx.btc * priceUSD, from: tx.from || '', outs: tx.outs || [], timeStr: wibTime(Date.now()) };
-      alerts.unshift(alert);
-      newIds.add(tx.txid);
-    }
-    alerts = alerts.slice(0, 50);
-    document.getElementById('dot').classList.remove('off');
-    document.getElementById('statusText').textContent = 'Live · sumber: ' + txRes.source + ' · update ' + wibTime(Date.now());
-  } catch (e) {
-    document.getElementById('dot').classList.add('off');
-    document.getElementById('statusText').textContent = 'Koneksi gagal, mencoba lagi...';
-  }
-  render(newIds);
-}
-
-async function pollIDR() {
-  const idr = await getPriceIDR();
-  if (idr) document.getElementById('priceIDR').textContent = fmtIDR(idr);
-}
-
 document.querySelectorAll('.thresh button').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.thresh button').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     displayThreshold = parseInt(btn.dataset.t, 10);
-    render(new Set());
+    renderFeed(new Set());
   });
 });
 
-poll();
-pollIDR();
-setInterval(poll, 15000);
-setInterval(pollIDR, 60000);
+// Jalan pertama kali, lalu masing-masing update di interval sendiri.
+updateTxs();
+updatePrice();
+updateStats();
+updateIDR();
+setInterval(updateTxs, 20000);
+setInterval(updatePrice, 30000);
+setInterval(updateStats, 30000);
+setInterval(updateIDR, 60000);
 </script>
 </body>
 </html>
